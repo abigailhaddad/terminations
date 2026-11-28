@@ -1,15 +1,15 @@
 {
-  "total_terminations": 67966,
-  "unique_contracts": 65520,
+  "total_terminations": 101662,
+  "unique_contracts": 98114,
   "by_reason": {
-    "Terminate for Convenience (complete or partial)": 67078,
-    "Terminate for Cause": 584,
-    "Terminate for Default (complete or partial)": 304
+    "Terminate for Convenience (complete or partial)": 100458,
+    "Terminate for Default (complete or partial)": 414,
+    "Terminate for Cause": 790
   },
-  "net_dollar_change": -6757582073,
-  "unique_contractors": 9595,
+  "net_dollar_change": -8566110032,
+  "unique_contractors": 10878,
   "unique_agencies": 51,
-  "built_at": "2026-11-06T18:34Z",
-  "latest_termination_date": "2026-09-30",
-  "as_of": "2026-11-06"
+  "built_at": "2026-11-28T16:21Z",
+  "latest_termination_date": "2026-11-04",
+  "as_of": "2026-11-28"
 }

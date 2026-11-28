@@ -1,15 +1,17 @@
 {
-  "as_of": "2026-11-06",
+  "as_of": "2026-11-28",
   "fetch": {
-    "fiscal_years": [
-      2025,
-      2026
-    ],
+    "first_fiscal_year": 2025,
     "termination_codes": {
       "E": "Terminate for Default (complete or partial)",
       "F": "Terminate for Convenience (complete or partial)",
       "X": "Terminate for Cause"
-    }
+    },
+    "fiscal_years": [
+      2025,
+      2026,
+      2027
+    ]
   },
   "termination_codes": {
     "E": "Terminate for Default (complete or partial)",
