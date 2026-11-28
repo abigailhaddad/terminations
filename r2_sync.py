@@ -20,7 +20,10 @@ ACCESS_KEY = os.environ["CF_R2_ACCESS_KEY_ID"]
 SECRET_KEY = os.environ["CF_R2_SECRET_ACCESS_KEY"]
 
 DEFAULT_PREFIX = settings.R2_PREFIX   # config.yaml site.r2_prefix, or CF_R2_PREFIX
-DEFAULT_SUFFIXES = (".csv", ".not_found")
+# .archive: the sidecar naming the archive datestamp a checkpoint came from
+# (checkpoints.py). Without it in R2, a chained run could not tell this
+# month's files from last month's.
+DEFAULT_SUFFIXES = (".csv", ".not_found", ".archive")
 
 
 def _client():
@@ -134,7 +137,7 @@ if __name__ == "__main__":
     parser.add_argument("--dir", default="data/bulk_checkpoints")
     parser.add_argument("--prefix", default=DEFAULT_PREFIX)
     parser.add_argument("--suffix", action="append",
-                        help="File extension to include (upload only). Default: .csv, .not_found")
+                        help="File extension to include (upload only). Default: .csv, .not_found, .archive")
     parser.add_argument("--mirror", action="store_true",
                         help="Upload only: delete R2 objects under --prefix not in this upload.")
     parser.add_argument("--summary-file", default="",

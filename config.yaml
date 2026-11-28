@@ -11,8 +11,11 @@ site:
   r2_prefix: terminations/             # folder inside the R2 bucket
 
 fetch:
-  # Fiscal years to pull. USASpending bulk archives go back to FY2017.
-  fiscal_years: [2025, 2026]
+  # First fiscal year to pull. USASpending bulk archives go back to FY2017.
+  # The last year is the current federal FY (1 Oct starts the next one),
+  # worked out from the date -- see checkpoints.py. The current and prior FY
+  # are re-downloaded from each new monthly archive; earlier years are kept.
+  first_fiscal_year: 2025
 
   # action_type_code values that indicate a termination.
   # Only rows with these codes are kept; all other modifications are dropped

@@ -18,6 +18,8 @@ from pathlib import Path
 
 import yaml
 
+import checkpoints
+
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 
 BULK_CSV       = Path("data/terminations_bulk.csv")
@@ -84,9 +86,19 @@ def _maybe_hydrate_from_r2() -> None:
     r2_sync.download_state(CHECKPOINT_DIR)
 
 
+def _check_one_archive_per_year() -> None:
+    """Refuse to build from a fiscal year whose checkpoints came from different
+    monthly archives (see checkpoints.py). fetch_awards.py should never leave
+    that behind; this catches a build_only run or a hand-edited R2 folder."""
+    problems = checkpoints.mixed_archive_problems(CHECKPOINT_DIR)
+    if problems:
+        raise SystemExit("Refusing to build from mixed archive months:\n  " + "\n  ".join(problems))
+
+
 def _pick_sources() -> list[Path]:
     """Prefer merged bulk CSV; fall back to per-agency checkpoints."""
     _maybe_hydrate_from_r2()
+    _check_one_archive_per_year()
     if BULK_CSV.exists() and BULK_CSV.stat().st_size > 0:
         return [BULK_CSV]
     cps = sorted(CHECKPOINT_DIR.glob("FY*.csv"))
@@ -418,10 +430,18 @@ def build_filter_options(records: list) -> dict:
     }
 
 
-def build_config_mirror() -> dict:
+def build_config_mirror(records: list[dict] | None = None) -> dict:
+    # methodology.html shows fetch.fiscal_years: the years the rows fall in.
+    years = set()
+    for r in records or []:
+        try:
+            years.add(checkpoints.fiscal_year(date.fromisoformat(r.get("termination_date") or "")))
+        except ValueError:
+            pass
+    years = sorted(years)
     return {
         "as_of":              TODAY_STR,
-        "fetch":              CONFIG["fetch"],
+        "fetch":              {**CONFIG["fetch"], "fiscal_years": years},
         "termination_codes":  TERMINATION_CODES,
     }
 
@@ -446,7 +466,7 @@ def main():
           f"net ${summary['net_dollar_change']/1e9:.2f}B (negative = pulled back)")
 
     filters = build_filter_options(records)
-    config_mirror = build_config_mirror()
+    config_mirror = build_config_mirror(records)
 
     payload = encode_terminations(records)
 

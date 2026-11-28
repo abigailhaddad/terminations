@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       fy:
-        description: "Space-separated fiscal years (e.g. '2026 2025'). Blank = config.yaml default."
+        description: "Space-separated fiscal years (e.g. '2026 2025'). Blank = config.yaml first_fiscal_year through the current FY."
         required: false
         default: ""
       agencies:
@@ -19,6 +19,10 @@ on:
         description: "Skip fetch, just rebuild dashboard from R2 checkpoints"
         type: boolean
         default: false
+      stalled_hops:
+        description: "(chain bookkeeping; leave 0) earlier runs in a row IP-blocked before finishing any file"
+        required: false
+        default: "0"
   schedule:
     - cron: "0 9 1 * *"  # 1st of each month at 9am UTC
 
@@ -59,24 +63,33 @@ jobs:
       - name: Download checkpoints from R2
         run: python r2_sync.py download --dir data/bulk_checkpoints
 
+      # No --force-current-fy any more: every run re-downloads the current and
+      # prior FY files that are not from the latest archive (checkpoints.py),
+      # so a chained run resumes the same archive month instead of keeping
+      # last month's files.
       - name: Run fetch
         id: fetch
+        env:
+          IN_AGENCIES: ${{ inputs.agencies }}
+          IN_FY: ${{ inputs.fy }}
+          IN_FORCE: ${{ inputs.force }}
+          IN_STALLED: ${{ inputs.stalled_hops }}
         run: |
-          ARGS="--summary-file $GITHUB_STEP_SUMMARY"
-          if [ -n "${{ inputs.agencies }}" ]; then
-            ARGS="$ARGS --agencies ${{ inputs.agencies }}"
+          ARGS="--summary-file $GITHUB_STEP_SUMMARY --stalled-hops ${IN_STALLED:-0}"
+          if [ -n "$IN_AGENCIES" ]; then
+            ARGS="$ARGS --agencies $IN_AGENCIES"
           fi
-          if [ -n "${{ inputs.fy }}" ]; then
-            ARGS="$ARGS --fy ${{ inputs.fy }}"
+          if [ -n "$IN_FY" ]; then
+            ARGS="$ARGS --fy $IN_FY"
           fi
-          if [ "${{ inputs.force }}" = "true" ]; then
+          if [ "$IN_FORCE" = "true" ]; then
             ARGS="$ARGS --force"
           fi
-          if [ "${{ github.event_name }}" = "schedule" ]; then
-            ARGS="$ARGS --force-current-fy"
-          fi
+          # $ARGS is a list of flags: word splitting is intended.
+          # shellcheck disable=SC2086
           python fetch_awards.py $ARGS
-          echo "status=$(cat data/scan_status.txt)" >> $GITHUB_OUTPUT
+          echo "status=$(cat data/scan_status.txt)" >> "$GITHUB_OUTPUT"
+          echo "next_stalled=$(cat data/next_stalled_hops.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Upload checkpoints to R2
         if: always()
@@ -84,15 +97,32 @@ jobs:
 
       - name: R2 summary
         if: always()
-        run: python r2_sync.py summary --summary-file $GITHUB_STEP_SUMMARY
+        run: python r2_sync.py summary --summary-file "$GITHUB_STEP_SUMMARY"
 
+      # fetch_awards.py decides whether to chain: after 3 runs in a row blocked
+      # before finishing any file it exits 1 (status "stalled") instead, so this
+      # step is skipped, the job fails and the notify job opens the issue.
+      # fy/agencies carry over so a chained run does not widen the scope;
+      # force does not, or every hop would delete the previous hop's work.
       - name: Chain next run if IP blocked
         if: steps.fetch.outputs.status == 'blocked'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NEXT_STALLED: ${{ steps.fetch.outputs.next_stalled }}
+          IN_AGENCIES: ${{ inputs.agencies }}
+          IN_FY: ${{ inputs.fy }}
         run: |
-          echo "IP blocked -- chaining next run with fresh runner IP"
-          gh workflow run fetch.yml --repo ${{ github.repository }}
+          echo "IP blocked -- chaining next run with fresh runner IP (stalled_hops=$NEXT_STALLED)"
+          # The dispatch API fails transiently; one miss would strand the chain.
+          for i in 1 2 3 4 5; do
+            if gh workflow run fetch.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
+                 -f stalled_hops="$NEXT_STALLED" -f fy="$IN_FY" -f agencies="$IN_AGENCIES"; then
+              exit 0
+            fi
+            echo "dispatch failed, retry $i"; sleep $((i * 10))
+          done
+          echo "::error::could not dispatch the next run"
+          exit 1
 
   build:
     runs-on: ubuntu-latest
@@ -134,11 +164,11 @@ jobs:
           git add web/data
           if git diff --cached --quiet; then
             echo "No dashboard changes to commit."
-            echo "committed=false" >> $GITHUB_OUTPUT
+            echo "committed=false" >> "$GITHUB_OUTPUT"
           else
             git commit -m "Update dashboard data [skip ci]"
             git push
-            echo "committed=true" >> $GITHUB_OUTPUT
+            echo "committed=true" >> "$GITHUB_OUTPUT"
           fi
 
       # Vercel watched the prod branch and built on push, so publishing needed

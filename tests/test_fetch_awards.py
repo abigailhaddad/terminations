@@ -1,3 +1,5 @@
+from datetime import date
+
 import pytest
 
 import fetch_awards as fa
@@ -59,6 +61,8 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(fa, "CHECKPOINT_DIR", ckpt)
     monkeypatch.setattr(fa, "OUTPUT_CSV", tmp_path / "data" / "terminations_bulk.csv")
     write_checkpoint(ckpt, "FY2026_097.csv", [row(1), row(2, "X")])
+    fa.checkpoints.write_tag(ckpt, 2026, "097", "20261101")   # from the current archive
+    monkeypatch.setattr(fa.checkpoints, "today_utc", lambda: date(2026, 11, 28))
     monkeypatch.setattr(fa, "_get_latest_datestamp", lambda: "20261101")
     monkeypatch.setattr(fa, "get_agencies", lambda: {"097": "Defense", "036": "Veterans"})
     monkeypatch.setattr("sys.argv", ["fetch_awards.py", "--fy", "2026"])
@@ -81,6 +85,7 @@ def test_an_ip_block_chains_the_next_run_and_does_not_fail(sandbox, monkeypatch)
 
 def test_when_everything_is_already_downloaded_the_status_is_done(sandbox, monkeypatch):
     write = write_checkpoint(fa.CHECKPOINT_DIR, "FY2026_036.csv", [row(3)])
+    fa.checkpoints.write_tag(fa.CHECKPOINT_DIR, 2026, "036", "20261101")
     assert write.exists()
     monkeypatch.setattr(fa, "download_zip", lambda url: pytest.fail("should not download"))
     fa.main()
@@ -138,3 +143,151 @@ def test_a_finished_scan_leaves_the_checkpoint_and_no_temp_file(sandbox, monkeyp
     ckpt = sandbox / "data" / "bulk_checkpoints"
     assert len((ckpt / "FY2026_036.csv").read_text().splitlines()) == 4
     assert not list(ckpt.glob("*.tmp"))
+
+
+# --- refresh by archive datestamp, and the chain cap ---
+
+def _run(monkeypatch, *argv):
+    monkeypatch.setattr("sys.argv", ["fetch_awards.py", *argv])
+    fa.main()
+
+
+def _fake_download(tmp_path, plan):
+    """download_zip stand-in. plan maps 'FY2026_036' to a sentinel or a row count;
+    anything else is a one-row zip. Records the URLs asked for."""
+    asked = []
+
+    def dl(url):
+        name = url.rsplit("/", 1)[1]
+        key = "_".join(name.split("_")[:2])
+        asked.append(name)
+        got = plan.get(key, 1)
+        if not isinstance(got, int):
+            return got
+        zp = tmp_path / f"{key}.zip"
+        _zip_with_rows(zp, got)
+        return str(zp)
+    return dl, asked
+
+
+def test_blocked_chain_resumes_the_same_archive_instead_of_keeping_last_months_files(sandbox, monkeypatch):
+    """Replays 2026-11-01: hop 1 re-downloads some FY2026 files, is IP-blocked; hop 2
+    starts from the same folder (as restored from R2). The leftover file from the
+    older archive must be downloaded again, not counted as done."""
+    ck = fa.CHECKPOINT_DIR
+    for code in ("097", "036"):
+        write_checkpoint(ck, f"FY2026_{code}.csv", [row(int(code))])
+        fa.checkpoints.write_tag(ck, 2026, code, "20261006")        # last month's archive
+    monkeypatch.setattr(fa, "_get_latest_datestamp", lambda: "20261106")
+
+    dl, asked = _fake_download(sandbox, {"FY2026_036": fa.IP_BLOCKED})
+    monkeypatch.setattr(fa, "download_zip", dl)
+    _run(monkeypatch, "--fy", "2026")
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "blocked"
+    assert fa.checkpoints.read_tag(ck, 2026, "097") == "20261106"
+    assert fa.checkpoints.read_tag(ck, 2026, "036") == "20261006"   # untouched, still old
+
+    dl, asked = _fake_download(sandbox, {})
+    monkeypatch.setattr(fa, "download_zip", dl)
+    _run(monkeypatch, "--fy", "2026")
+    assert asked == ["FY2026_036_Contracts_Full_20261106.zip"]      # only the stale one
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "done"
+    assert fa.checkpoints.mixed_archive_problems(ck) == []
+
+
+def test_default_years_on_1_december_2026_fetch_fy2027_and_refresh_fy2026_not_fy2025(sandbox, monkeypatch):
+    ck = fa.CHECKPOINT_DIR
+    (ck / "FY2026_097.archive").unlink()                     # pre-tag file, as in R2 today
+    for code in ("097", "036"):
+        write_checkpoint(ck, f"FY2025_{code}.csv", [row(int(code), date="2025-03-01")])
+    write_checkpoint(ck, "FY2026_036.csv", [row(36)])
+    monkeypatch.setattr(fa.checkpoints, "today_utc", lambda: date(2026, 12, 1))
+    monkeypatch.setattr(fa, "_get_latest_datestamp", lambda: "20261106")
+    dl, asked = _fake_download(sandbox, {})
+    monkeypatch.setattr(fa, "download_zip", dl)
+    _run(monkeypatch)                                        # no --fy: the computed window
+    assert sorted(asked) == sorted(f"FY{fy}_{c}_Contracts_Full_20261106.zip"
+                                   for fy in (2026, 2027) for c in ("097", "036"))
+    assert not fa.checkpoints.read_tag(ck, 2025, "097")      # FY2025 kept as it was
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "done"
+
+
+def test_same_archive_as_last_run_downloads_nothing(sandbox, monkeypatch):
+    write_checkpoint(fa.CHECKPOINT_DIR, "FY2026_036.csv", [row(3)])
+    fa.checkpoints.write_tag(fa.CHECKPOINT_DIR, 2026, "036", "20261101")
+    monkeypatch.setattr(fa, "download_zip", lambda url: pytest.fail("should not download"))
+    _run(monkeypatch, "--fy", "2026", "--force-current-fy")   # old flag: accepted, ignored
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "done"
+
+
+def test_a_404_replaces_an_old_csv_and_a_csv_replaces_an_old_404(sandbox, monkeypatch):
+    ck = fa.CHECKPOINT_DIR
+    fa.checkpoints.write_tag(ck, 2026, "097", "20261006")
+    (ck / "FY2026_036.not_found").touch()
+    monkeypatch.setattr(fa, "_get_latest_datestamp", lambda: "20261106")
+    dl, _ = _fake_download(sandbox, {"FY2026_097": fa.NOT_FOUND, "FY2026_036": 2})
+    monkeypatch.setattr(fa, "download_zip", dl)
+    _run(monkeypatch, "--fy", "2026")
+    assert not (ck / "FY2026_097.csv").exists() and (ck / "FY2026_097.not_found").exists()
+    assert (ck / "FY2026_036.csv").exists() and not (ck / "FY2026_036.not_found").exists()
+    assert {fa.checkpoints.read_tag(ck, 2026, c) for c in ("097", "036")} == {"20261106"}
+
+
+def test_a_leftover_file_from_an_older_archive_fails_the_run(sandbox, monkeypatch):
+    """An agency no longer on the list keeps its old FY2026 file; building would mix months."""
+    ck = fa.CHECKPOINT_DIR
+    write_checkpoint(ck, "FY2026_036.csv", [row(3)])
+    fa.checkpoints.write_tag(ck, 2026, "036", "20261101")
+    write_checkpoint(ck, "FY2026_999.csv", [row(9)])
+    fa.checkpoints.write_tag(ck, 2026, "999", "20261006")
+    monkeypatch.setattr(fa, "download_zip", lambda url: pytest.fail("should not download"))
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, "--fy", "2026")
+    assert exc.value.code == 1
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "incomplete"
+
+
+def test_force_removes_tags_too(sandbox, monkeypatch):
+    dl, asked = _fake_download(sandbox, {})
+    monkeypatch.setattr(fa, "download_zip", dl)
+    _run(monkeypatch, "--fy", "2026", "--force")
+    assert len(asked) == 2
+
+
+@pytest.mark.parametrize("progress, stalled, expected", [
+    (5, 0, (True, 0)),
+    (5, 2, (True, 0)),     # a hop that finished files resets the count
+    (0, 0, (True, 1)),
+    (0, 1, (True, 2)),
+    (0, 2, (False, 3)),    # third blocked hop in a row with nothing finished: stop
+])
+def test_chain_decision(progress, stalled, expected):
+    assert fa.chain_decision(True, progress, stalled) == expected
+
+
+def test_no_block_no_chain():
+    assert fa.chain_decision(False, 0, 2) == (False, 0)
+
+
+def test_blocked_with_no_progress_hands_on_the_count(sandbox, monkeypatch):
+    monkeypatch.setattr(fa, "download_zip", lambda url: fa.IP_BLOCKED)
+    _run(monkeypatch, "--fy", "2026", "--stalled-hops", "1")
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "blocked"
+    assert (sandbox / "data" / "next_stalled_hops.txt").read_text() == "2"
+
+
+def test_blocked_after_progress_resets_the_count(sandbox, monkeypatch):
+    fa.CHECKPOINT_DIR.joinpath("FY2026_097.archive").unlink()   # 097 needs a download
+    dl, _ = _fake_download(sandbox, {"FY2026_036": fa.IP_BLOCKED})
+    monkeypatch.setattr(fa, "download_zip", dl)
+    _run(monkeypatch, "--fy", "2026", "--stalled-hops", "2")
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "blocked"
+    assert (sandbox / "data" / "next_stalled_hops.txt").read_text() == "0"
+
+
+def test_third_stalled_hop_stops_the_chain_and_fails(sandbox, monkeypatch):
+    monkeypatch.setattr(fa, "download_zip", lambda url: fa.IP_BLOCKED)
+    with pytest.raises(SystemExit) as exc:
+        _run(monkeypatch, "--fy", "2026", "--stalled-hops", "2")
+    assert exc.value.code == 1
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "stalled"

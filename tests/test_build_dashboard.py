@@ -71,3 +71,37 @@ def test_zero_total_obligated_stays_zero_not_null(tmp_path, monkeypatch):
     out = bd.build_contracts_json(recs)
     by_key = {r["piid"]: r["total_obligated"] for r in out}
     assert by_key == {"ABC001": 0, "ABC002": None}
+
+
+# --- one archive month per fiscal year ---
+
+import pytest
+
+import checkpoints
+
+
+def test_build_refuses_a_year_mixed_from_two_archives(tmp_path, monkeypatch):
+    ck = tmp_path / "ck"
+    write_checkpoint(ck, "FY2026_097.csv", [row(1)])
+    write_checkpoint(ck, "FY2026_036.csv", [row(2)])
+    checkpoints.write_tag(ck, 2026, "097", "20261106")      # 036 left over, untagged
+    monkeypatch.setattr(bd, "BULK_CSV", tmp_path / "none.csv")
+    monkeypatch.setattr(bd, "CHECKPOINT_DIR", ck)
+    with pytest.raises(SystemExit) as exc:
+        bd.stream_and_aggregate()
+    assert "FY2026" in str(exc.value)
+
+
+def test_build_accepts_untagged_older_years_next_to_tagged_ones(tmp_path, monkeypatch):
+    ck = tmp_path / "ck"
+    write_checkpoint(ck, "FY2025_097.csv", [row(1, date="2025-03-01")])
+    write_checkpoint(ck, "FY2026_097.csv", [row(2)])
+    write_checkpoint(ck, "FY2027_097.csv", [row(3, date="2026-10-02")])
+    checkpoints.write_tag(ck, 2026, "097", "20261106")
+    checkpoints.write_tag(ck, 2027, "097", "20261106")
+    monkeypatch.setattr(bd, "BULK_CSV", tmp_path / "none.csv")
+    monkeypatch.setattr(bd, "CHECKPOINT_DIR", ck)
+    records = bd.build_contracts_json(bd.enrich_contracts(bd.stream_and_aggregate()))
+    assert len(records) == 3
+    # methodology.html shows the years the rows fall in
+    assert bd.build_config_mirror(records)["fetch"]["fiscal_years"] == [2025, 2026, 2027]

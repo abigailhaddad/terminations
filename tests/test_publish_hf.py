@@ -198,3 +198,41 @@ def test_a_hub_error_while_reading_the_published_table_does_not_disable_the_guar
         raise EntryNotFoundError("no such file")
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", missing)
     assert ph.published_rows(None, "x/y") == 0
+
+
+# --- FY2027 joins the table ---
+
+def test_card_names_the_fiscal_years_the_rows_fall_in(tmp_path, monkeypatch):
+    ck = tmp_path / "ck"
+    write_checkpoint(ck, "FY2026_097.csv", [row(1, date="2026-09-30")])
+    write_checkpoint(ck, "FY2027_097.csv", [row(2, date="2026-10-01")])
+    monkeypatch.setattr(bd, "BULK_CSV", tmp_path / "none.csv")
+    monkeypatch.setattr(bd, "CHECKPOINT_DIR", ck)
+    table = ph.to_arrow(ph.table_rows(bd.enrich_contracts(bd.stream_and_aggregate())))
+    card = ph.build_card(table, "2026-12-01", no_key_dropped=0)
+    assert "fiscal years 2026 to 2027" in card
+    assert "Only fiscal years 2026, 2027." in card
+
+
+def test_adding_an_fy2027_file_only_adds_rows_and_passes_the_shrink_guard(tmp_path, monkeypatch):
+    ck = tmp_path / "ck"
+    write_checkpoint(ck, "FY2025_097.csv", [row(1, date="2025-02-01"), row(2, date="2025-03-01")])
+    write_checkpoint(ck, "FY2026_097.csv", [row(3, date="2026-02-01")])
+    monkeypatch.setattr(bd, "BULK_CSV", tmp_path / "none.csv")
+    monkeypatch.setattr(bd, "CHECKPOINT_DIR", ck)
+
+    def build():
+        t = ph.to_arrow(ph.table_rows(bd.enrich_contracts(bd.stream_and_aggregate())))
+        assert ph.verify(t, ph.source_index(ck)) == []
+        return t
+
+    before = build()
+    write_checkpoint(ck, "FY2027_097.csv", [row(4, date="2026-10-15"), row(5, date="2026-11-02")])
+    after = build()
+    old, new = (set(t.column("transaction_key").to_pylist()) for t in (before, after))
+    assert old < new and len(new - old) == 2
+
+    monkeypatch.setattr(ph, "published_rows", lambda api, repo: before.num_rows)
+    api = FakeApi()
+    ph.upload(_files(tmp_path), after.num_rows, api=api)
+    assert len(api.commits) == 1

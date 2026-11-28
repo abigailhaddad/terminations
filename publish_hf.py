@@ -29,6 +29,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import build_dashboard as bd
+import checkpoints
 import settings
 from hf_retry import hf_retry
 
@@ -214,7 +215,8 @@ def build_card(table: pa.Table, as_of: str, no_key_dropped: int) -> str:
     reasons = Counter(table.column("termination_reason").to_pylist())
     awards = len(set(table.column("award_key").to_pylist()))
     agencies = len({a for a in table.column("awarding_agency").to_pylist() if a})
-    fy = bd.CONFIG["fetch"]["fiscal_years"]
+    # The fiscal years the rows actually fall in, not the configured range.
+    fy = sorted({checkpoints.fiscal_year(d) for d in dates})
     code_rows = "\n".join(f"| `{c}` | {label} |" for c, label in bd.TERMINATION_CODES.items())
     reason_rows = "\n".join(f"| {r} | {c:,} |" for r, c in reasons.most_common())
     col_rows = "\n".join(f"| `{name}` | {desc} |" for name, _, _, desc in COLUMNS)
