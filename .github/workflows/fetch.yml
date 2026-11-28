@@ -25,6 +25,7 @@ on:
 permissions:
   actions: write
   contents: write
+  issues: write   # notify job opens/comments an issue when a run fails
 
 concurrency:
   group: fetch-terminations
@@ -212,3 +213,17 @@ jobs:
           git fetch origin main prod || git fetch origin main
           git checkout -B prod origin/main
           git push origin prod --force-with-lease
+
+  notify:
+    runs-on: ubuntu-latest
+    needs: [fetch, build, publish_hf, promote]
+    if: failure()
+    steps:
+      - name: Open or comment on issue on failure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          title="Fetch terminations failed"
+          body="Run failed: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Jobs: fetch=${{ needs.fetch.result }}, build=${{ needs.build.result }}, publish_hf=${{ needs.publish_hf.result }}, promote=${{ needs.promote.result }}. A failed fetch skips the build and the Hugging Face upload; publish_hf refuses a table more than 0.5% smaller than the published one."
+          num=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number -q '.[0].number')
+          if [ -n "$num" ]; then gh issue comment "$num" -R "$GITHUB_REPOSITORY" --body "$body"; else gh issue create -R "$GITHUB_REPOSITORY" --title "$title" --body "$body"; fi

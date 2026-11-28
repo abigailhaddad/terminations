@@ -30,6 +30,7 @@ import pyarrow.parquet as pq
 
 import build_dashboard as bd
 import settings
+from hf_retry import hf_retry
 
 csv.field_size_limit(min(sys.maxsize, 2**31 - 1))
 
@@ -309,8 +310,18 @@ def published_rows(api, repo_id: str) -> int:
     from huggingface_hub import hf_hub_download
     from huggingface_hub.errors import EntryNotFoundError, RepositoryNotFoundError
     try:
-        path = hf_hub_download(repo_id, TABLE_PATH, repo_type="dataset", token=os.environ.get("HF_TOKEN"))
-    except (EntryNotFoundError, RepositoryNotFoundError):
+        from huggingface_hub.errors import LocalEntryNotFoundError
+    except ImportError:  # old huggingface_hub
+        from huggingface_hub.utils import LocalEntryNotFoundError
+    try:
+        path = hf_retry(hf_hub_download, repo_id, TABLE_PATH, repo_type="dataset",
+                        token=os.environ.get("HF_TOKEN"))
+    except (EntryNotFoundError, RepositoryNotFoundError) as e:
+        # LocalEntryNotFoundError subclasses EntryNotFoundError: hf_hub_download raises
+        # it when the Hub answers 429/5xx or times out and nothing is cached. Returning
+        # 0 for that would switch the shrink guard off, so only "not there" counts.
+        if isinstance(e, LocalEntryNotFoundError):
+            raise
         return 0
     return pq.ParquetFile(path).metadata.num_rows
 
@@ -324,7 +335,8 @@ def upload(out_dir: Path, new_rows: int, allow_shrink: bool = False, api=None) -
     if before and new_rows < before * (1 - MAX_SHRINK) and not allow_shrink:
         sys.exit(f"Refusing to upload: {new_rows:,} rows would replace {before:,} already published "
                  f"(more than {100 * MAX_SHRINK:.1f}% smaller). Use --allow-shrink if that is right.")
-    info = api.create_commit(
+    info = hf_retry(
+        api.create_commit,
         repo_id=repo_id,
         repo_type="dataset",
         operations=[

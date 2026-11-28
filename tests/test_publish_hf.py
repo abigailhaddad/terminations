@@ -176,3 +176,25 @@ def test_failed_verification_returns_non_zero_and_never_uploads(built, tmp_path,
     monkeypatch.setattr(ph, "to_arrow", lambda rows: table)  # table now lacks that row
     monkeypatch.setattr(ph, "upload", lambda *a, **k: pytest.fail("must not upload"))
     assert ph.main(["--out", str(tmp_path / "o"), "--upload"]) == 1
+
+
+def test_a_hub_error_while_reading_the_published_table_does_not_disable_the_guard(monkeypatch):
+    # hf_hub_download raises LocalEntryNotFoundError (a subclass of EntryNotFoundError)
+    # on a 429/5xx/timeout with no cache; that must stop the run, not read as "0 rows".
+    import huggingface_hub
+    from huggingface_hub.errors import EntryNotFoundError
+    try:
+        from huggingface_hub.errors import LocalEntryNotFoundError
+    except ImportError:
+        from huggingface_hub.utils import LocalEntryNotFoundError
+
+    def boom(*a, **k):
+        raise LocalEntryNotFoundError("hub unreachable")
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", boom)
+    with pytest.raises(LocalEntryNotFoundError):
+        ph.published_rows(None, "x/y")
+
+    def missing(*a, **k):
+        raise EntryNotFoundError("no such file")
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", missing)
+    assert ph.published_rows(None, "x/y") == 0
