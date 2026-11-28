@@ -247,11 +247,48 @@ def test_a_leftover_file_from_an_older_archive_fails_the_run(sandbox, monkeypatc
     assert (sandbox / "data" / "scan_status.txt").read_text() == "incomplete"
 
 
-def test_force_removes_tags_too(sandbox, monkeypatch):
+def test_force_refreshes_files_not_from_the_current_archive_and_keeps_the_rest(sandbox, monkeypatch):
+    ck = fa.CHECKPOINT_DIR
+    write_checkpoint(ck, "FY2025_097.csv", [row(1, date="2025-03-01")])     # untagged, older archive
+    write_checkpoint(ck, "FY2025_036.csv", [row(2, date="2025-03-01")])
+    fa.checkpoints.write_tag(ck, 2025, "036", "20261101")                    # already current
     dl, asked = _fake_download(sandbox, {})
     monkeypatch.setattr(fa, "download_zip", dl)
-    _run(monkeypatch, "--fy", "2026", "--force")
-    assert len(asked) == 2
+    _run(monkeypatch, "--fy", "2025", "--force")
+    assert asked == ["FY2025_097_Contracts_Full_20261101.zip"]
+    assert {fa.checkpoints.read_tag(ck, 2025, c) for c in ("097", "036")} == {"20261101"}
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "done"
+
+
+def test_a_forced_refresh_cut_short_by_a_block_is_finished_by_the_chained_run(sandbox, monkeypatch):
+    """2026-11-28: --fy 2025 --force refreshed 33 of 190 files, was blocked, and the chained run
+    (which then got no --force) counted the 157 old files as done. With --force carried to the
+    chained run, hop 2 downloads the rest, and only then is the year done."""
+    ck = fa.CHECKPOINT_DIR
+    for code in ("097", "036"):
+        write_checkpoint(ck, f"FY2025_{code}.csv", [row(int(code), date="2025-03-01")])   # untagged
+    # hop 1: 097 refreshed, then blocked on 036
+    dl, asked = _fake_download(sandbox, {"FY2025_036": fa.IP_BLOCKED})
+    monkeypatch.setattr(fa, "download_zip", dl)
+    _run(monkeypatch, "--fy", "2025", "--force")
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "blocked"
+    assert fa.checkpoints.read_tag(ck, 2025, "097") == "20261101"
+    assert fa.checkpoints.read_tag(ck, 2025, "036") is None          # old file still there, untagged
+    # hop 2, same inputs as the workflow now passes on
+    dl, asked = _fake_download(sandbox, {})
+    monkeypatch.setattr(fa, "download_zip", dl)
+    _run(monkeypatch, "--fy", "2025", "--force")
+    assert asked == ["FY2025_036_Contracts_Full_20261101.zip"]
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "done"
+    assert not fa.checkpoints.mixed_archive_problems(ck)
+
+
+def test_without_force_an_old_year_still_counts_existing_files_as_done(sandbox, monkeypatch):
+    write_checkpoint(fa.CHECKPOINT_DIR, "FY2025_097.csv", [row(1, date="2025-03-01")])
+    write_checkpoint(fa.CHECKPOINT_DIR, "FY2025_036.csv", [row(2, date="2025-03-01")])
+    monkeypatch.setattr(fa, "download_zip", lambda url: pytest.fail("should not download"))
+    _run(monkeypatch, "--fy", "2025")
+    assert (sandbox / "data" / "scan_status.txt").read_text() == "done"
 
 
 @pytest.mark.parametrize("progress, stalled, expected", [

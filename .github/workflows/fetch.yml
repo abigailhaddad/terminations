@@ -12,7 +12,7 @@ on:
         required: false
         default: ""
       force:
-        description: "Re-download even if checkpoint exists"
+        description: "Refresh the chosen fiscal years from the current archive (files already from it are kept)"
         type: boolean
         default: false
       build_only:
@@ -102,8 +102,9 @@ jobs:
       # fetch_awards.py decides whether to chain: after 3 runs in a row blocked
       # before finishing any file it exits 1 (status "stalled") instead, so this
       # step is skipped, the job fails and the notify job opens the issue.
-      # fy/agencies carry over so a chained run does not widen the scope;
-      # force does not, or every hop would delete the previous hop's work.
+      # fy/agencies/force carry over so a chained run keeps the same scope.
+      # force no longer deletes anything: it makes the chosen years count as
+      # done only when tagged with the current archive, so carrying it resumes.
       - name: Chain next run if IP blocked
         if: steps.fetch.outputs.status == 'blocked'
         env:
@@ -111,12 +112,14 @@ jobs:
           NEXT_STALLED: ${{ steps.fetch.outputs.next_stalled }}
           IN_AGENCIES: ${{ inputs.agencies }}
           IN_FY: ${{ inputs.fy }}
+          IN_FORCE: ${{ inputs.force }}
         run: |
           echo "IP blocked -- chaining next run with fresh runner IP (stalled_hops=$NEXT_STALLED)"
           # The dispatch API fails transiently; one miss would strand the chain.
           for i in 1 2 3 4 5; do
             if gh workflow run fetch.yml --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF_NAME" \
-                 -f stalled_hops="$NEXT_STALLED" -f fy="$IN_FY" -f agencies="$IN_AGENCIES"; then
+                 -f stalled_hops="$NEXT_STALLED" -f fy="$IN_FY" -f agencies="$IN_AGENCIES" \
+                 -f force="${IN_FORCE:-false}"; then
               exit 0
             fi
             echo "dispatch failed, retry $i"; sleep $((i * 10))

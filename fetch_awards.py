@@ -19,7 +19,7 @@ Run:
     python3 fetch_awards.py                         # all agencies, FY from config.yaml
     python3 fetch_awards.py --fy 2026               # one year
     python3 fetch_awards.py --agencies 097 036      # specific agencies
-    python3 fetch_awards.py --force                 # re-download everything
+    python3 fetch_awards.py --fy 2025 --force       # refresh FY2025 from the current archive
 """
 
 import argparse
@@ -196,7 +196,9 @@ def main() -> None:
     parser.add_argument("--agencies", nargs="+", default=None,
                         help="Specific agency codes (default: all toptier)")
     parser.add_argument("--force", action="store_true",
-                        help="Re-download even if checkpoint exists")
+                        help="Refresh the --fy years from the current archive: a checkpoint counts as done "
+                             "only if it is tagged with the current datestamp. Nothing is deleted up front, "
+                             "so a chained run (the workflow carries --force) resumes instead of starting over")
     parser.add_argument("--force-current-fy", action="store_true",
                         help="No longer needed: the current and prior FY are re-downloaded "
                              "whenever the archive datestamp changes. Accepted and ignored.")
@@ -212,7 +214,13 @@ def main() -> None:
     today = checkpoints.today_utc()
     if args.fy is None:
         args.fy = checkpoints.fiscal_years(FIRST_FY, today)
-    refresh = sorted(checkpoints.refresh_years(today) & set(args.fy))
+    # --force makes every requested year a refresh year. It used to delete the
+    # checkpoints up front instead; the workflow did not carry --force to the
+    # chained run (that would have deleted each hop's work), so the chained run
+    # pulled the old files back from R2 and counted them as done (2026-11-28:
+    # 33 of 190 FY2025 files refreshed, the build then refused the mixed year).
+    refresh_set = checkpoints.refresh_years(today) | (set(args.fy) if args.force else set())
+    refresh = sorted(refresh_set & set(args.fy))
 
     global DATESTAMP
     DATESTAMP = _get_latest_datestamp()
@@ -223,15 +231,6 @@ def main() -> None:
     agencies = get_agencies()
     if args.agencies:
         agencies = {c: agencies.get(c, f"Agency {c}") for c in args.agencies}
-
-    if args.force:
-        for fy in args.fy:
-            for code in agencies:
-                for p in [checkpoint_path(fy, code), not_found_path(fy, code),
-                          checkpoints.tag_path(CHECKPOINT_DIR, fy, code)]:
-                    if p.exists():
-                        print(f"  --force: removing {p.name}")
-                        p.unlink()
 
     if args.force_current_fy:
         print("  --force-current-fy is no longer needed and is ignored "
