@@ -34,6 +34,9 @@ with open(CONFIG_PATH) as _f:
     CONFIG = yaml.safe_load(_f)
 
 TERMINATION_CODES = dict(CONFIG["fetch"]["termination_codes"])   # {code: label}
+# A transaction in two checkpoints is a record USAspending re-dated across fiscal years
+# (see copy_rank). A handful is normal; many more means something else is wrong.
+MAX_REPEATED_TRANSACTIONS = 200
 PRICING_LABELS    = dict(CONFIG["labels"]["pricing_types"])
 
 # Cloudflare Pages hard-rejects any single file over 25 MiB. Nothing under
@@ -95,6 +98,25 @@ def _check_one_archive_per_year() -> None:
         raise SystemExit("Refusing to build from mixed archive months:\n  " + "\n  ".join(problems))
 
 
+def copy_rank(last_modified: str | None, path: Path) -> tuple:
+    """Which copy of a transaction to keep when it is in more than one checkpoint.
+
+    Each fiscal year's file comes from the archive it was downloaded from, and
+    the years before the refresh window are not re-downloaded. When USAspending
+    moves a transaction's action_date into another fiscal year, the old year's
+    file still has it under the old date and the new year's file has it under
+    the new one (2026-11-28: three FY2025 terminations re-dated into FY2026,
+    e.g. 7529_7529_75N95021F00001_P00001_75N95019D00031_0, 2025-05-06 in the
+    FY2025 file and 2026-04-21 in the FY2026 file, which USAspending's API now
+    gives). Keep the copy USAspending changed last (last_modified_date), then
+    the one from the newer archive tag, then the later fiscal year.
+    """
+    m = checkpoints._CHECKPOINT_RE.match(path.name)
+    fy = int(m.group(1)) if m else 0
+    tag = checkpoints.read_tag(path.parent, fy, m.group(2)) if m else None
+    return ((last_modified or "").strip(), tag or "", fy)
+
+
 def _pick_sources() -> list[Path]:
     """Prefer merged bulk CSV; fall back to per-agency checkpoints."""
     _maybe_hydrate_from_r2()
@@ -117,6 +139,8 @@ def stream_and_aggregate() -> list[dict]:
     records: list[dict] = []
     total_rows = 0
     skipped_no_key = 0
+    best: dict[str, tuple] = {}      # transaction key -> (rank, index in records)
+    replaced: list[str] = []
 
     for path in sources:
         print(f"  Streaming {path.name}...", end=" ", flush=True)
@@ -137,6 +161,15 @@ def stream_and_aggregate() -> list[dict]:
                 continue
 
             fao = _float(row, "federal_action_obligation")
+            txn = _val(row, "contract_transaction_unique_key")
+            rank = copy_rank(_val(row, "last_modified_date"), path)
+            if txn and txn in best:
+                replaced.append(txn)
+                if rank <= best[txn][0]:
+                    continue                      # keep the copy already held
+                records[best[txn][1]] = None      # this copy is newer; drop the held one
+            if txn:
+                best[txn] = (rank, len(records))
             records.append({
                 "key":                      key,
                 # One row per transaction. (key, mod, date, code) is NOT unique:
@@ -180,6 +213,15 @@ def stream_and_aggregate() -> list[dict]:
             })
 
         print(f"{file_rows:,} rows")
+
+    records = [r for r in records if r is not None]
+    if replaced:
+        print(f"  {len(replaced):,} transaction(s) found in more than one checkpoint; kept the copy "
+              f"USAspending changed last, e.g. {replaced[0]}")
+        if len(replaced) > MAX_REPEATED_TRANSACTIONS:
+            raise SystemExit(f"{len(replaced):,} transactions are in more than one checkpoint (limit "
+                             f"{MAX_REPEATED_TRANSACTIONS}). That is more than re-dated records explain; "
+                             "look before building.")
 
     unique_contracts = len({r["key"] for r in records})
     print(f"  Total: {total_rows:,} termination rows, "

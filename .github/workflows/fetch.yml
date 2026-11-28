@@ -156,6 +156,12 @@ jobs:
       - name: Check built site
         run: python run_checks.py
 
+      # The same row-by-row check publish_hf runs before uploading, run here before anything is
+      # committed or deployed, so the site never goes live with a table Hugging Face would refuse
+      # (2026-11-28: the site went live with 101,662 rows while publish_hf refused them).
+      - name: Verify the table against the source files
+        run: python publish_hf.py --check-summary --out build/hf-check
+
       - name: Commit dashboard JSONs
         id: commit
         run: |
@@ -224,11 +230,12 @@ jobs:
         if: ${{ env.HF_TOKEN != '' }}
         run: python publish_hf.py --check-summary --upload
 
+  # Only after the Hugging Face job has passed (it also passes, doing nothing, when HF_TOKEN is unset).
   promote:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [build]
-    if: ${{ always() && needs.build.result == 'success' }}
+    needs: [build, publish_hf]
+    if: ${{ always() && needs.build.result == 'success' && needs.publish_hf.result == 'success' }}
 
     steps:
       - uses: actions/checkout@v4

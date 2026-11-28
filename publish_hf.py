@@ -127,8 +127,14 @@ def source_index(checkpoint_dir: Path | None = None) -> dict:
     checkpoint_dir = checkpoint_dir or bd.CHECKPOINT_DIR   # read at call time, not import time
     codes = set(bd.TERMINATION_CODES)
     by_txn = {}
+    rank_of = {}
+    repeated = 0
     no_key = 0
     for path in sorted(glob.glob(str(checkpoint_dir / "FY*.csv"))):
+        name = Path(path).name                       # FY2026_075.csv
+        fy = int(name[2:6]) if name[2:6].isdigit() else 0
+        tag_file = Path(path).with_suffix(".archive")
+        tag = tag_file.read_text().strip() if tag_file.exists() else ""
         with open(path, newline="", encoding="utf-8-sig") as f:
             for row in csv.DictReader(f):
                 if (row.get("action_type_code") or "").strip().upper() not in codes:
@@ -137,13 +143,23 @@ def source_index(checkpoint_dir: Path | None = None) -> dict:
                     no_key += 1
                     continue
                 txn = (row.get("contract_transaction_unique_key") or "").strip()
+                # The same transaction in two files is a record USAspending re-dated into another
+                # fiscal year after the older year's file was downloaded. The copy changed last wins,
+                # then the newer archive, then the later year -- the rule build_dashboard.copy_rank
+                # states, written out again here so this stays a second path.
+                rank = ((row.get("last_modified_date") or "").strip(), tag, fy)
+                if txn in by_txn:
+                    repeated += 1
+                    if rank <= rank_of[txn]:
+                        continue
+                rank_of[txn] = rank
                 by_txn[txn] = (
                     (row.get("action_date") or "")[:10],
                     (row.get("action_type_code") or "").strip().upper(),
                     (row.get("modification_number") or "").strip(),
                     row.get("federal_action_obligation"),
                 )
-    return {"by_txn": by_txn, "no_key": no_key}
+    return {"by_txn": by_txn, "no_key": no_key, "repeated": repeated}
 
 
 def verify(table: pa.Table, source: dict, summary: dict | None = None) -> list[str]:
@@ -378,7 +394,8 @@ def main(argv=None) -> int:
     dates = [d for d in table.column("action_date").to_pylist() if d]
     print(f"\n{settings.HF_DATASET}")
     print(f"  rows            {table.num_rows:,}")
-    print(f"  source rows     {len(source['by_txn']):,}  (no key, dropped: {source['no_key']:,})")
+    print(f"  source rows     {len(source['by_txn']):,}  (no key, dropped: {source['no_key']:,}; "
+          f"in two checkpoints, newer copy kept: {source.get('repeated', 0):,})")
     print(f"  contracts       {len(set(table.column('award_key').to_pylist())):,}")
     print(f"  date range      {min(dates)} to {max(dates)}")
     print(f"  {TABLE_PATH}  {size / 1e6:.1f} MB")

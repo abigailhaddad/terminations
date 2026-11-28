@@ -236,3 +236,49 @@ def test_adding_an_fy2027_file_only_adds_rows_and_passes_the_shrink_guard(tmp_pa
     api = FakeApi()
     ph.upload(_files(tmp_path), after.num_rows, api=api)
     assert len(api.commits) == 1
+
+
+def _redated(tmp_path, monkeypatch, old_lm="2025-05-06 09:30:08+00", new_lm="2026-04-21 12:20:57+00"):
+    """The 2026-11-28 case: a FY2025 termination USAspending later re-dated into FY2026. The FY2025
+    file (an older archive, not refreshed) still has it under the old date; the FY2026 file has it
+    under the new one, with the same transaction key."""
+    ck = tmp_path / "ck"
+    k = "CONT_AWD_75N95021F00001_7529_75N95019D00031_7529"
+    old = row(1, key=k, mod="P00001", date="2025-05-06", fao="0.00", last_modified_date=old_lm)
+    new = row(1, key=k, mod="P00001", date="2026-04-21", fao="0.00", last_modified_date=new_lm)
+    write_checkpoint(ck, "FY2025_075.csv", [old, row(2, date="2025-02-01")])
+    write_checkpoint(ck, "FY2026_075.csv", [new, row(3)])
+    (ck / "FY2026_075.archive").write_text("20261106\n")
+    monkeypatch.setattr(bd, "BULK_CSV", tmp_path / "none.csv")
+    monkeypatch.setattr(bd, "CHECKPOINT_DIR", ck)
+    table = ph.to_arrow(ph.table_rows(bd.enrich_contracts(bd.stream_and_aggregate())))
+    return table, ph.source_index(ck), old["contract_transaction_unique_key"]
+
+
+def test_a_transaction_re_dated_into_another_year_is_kept_once_with_the_newer_copy(tmp_path, monkeypatch):
+    table, source, txn = _redated(tmp_path, monkeypatch)
+    assert table.num_rows == 3
+    assert ph.verify(table, source) == []
+    assert source["repeated"] == 1
+    i = table.column("transaction_key").to_pylist().index(txn)
+    assert table.column("action_date")[i].as_py() == date(2026, 4, 21)
+
+
+def test_the_newer_copy_wins_even_when_it_is_in_the_earlier_file(tmp_path, monkeypatch):
+    # last_modified_date decides, not file order: here the FY2025 copy is the one changed last.
+    table, source, txn = _redated(tmp_path, monkeypatch, old_lm="2026-06-01 00:00:00+00", new_lm="2026-04-21 12:20:57+00")
+    i = table.column("transaction_key").to_pylist().index(txn)
+    assert table.column("action_date")[i].as_py() == date(2025, 5, 6)
+    assert ph.verify(table, source) == []
+
+
+def test_many_repeated_transactions_stop_the_build(tmp_path, monkeypatch):
+    ck = tmp_path / "ck"
+    rows = [row(n) for n in range(5)]
+    write_checkpoint(ck, "FY2025_097.csv", rows)
+    write_checkpoint(ck, "FY2026_097.csv", rows)
+    monkeypatch.setattr(bd, "BULK_CSV", tmp_path / "none.csv")
+    monkeypatch.setattr(bd, "CHECKPOINT_DIR", ck)
+    monkeypatch.setattr(bd, "MAX_REPEATED_TRANSACTIONS", 3)
+    with pytest.raises(SystemExit, match="more than one checkpoint"):
+        bd.stream_and_aggregate()

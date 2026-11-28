@@ -9,7 +9,7 @@ FIELDS = [
     "total_dollars_obligated", "awarding_agency_name", "recipient_name",
     "prime_award_base_transaction_description", "award_description",
     "transaction_description", "usaspending_permalink",
-    "primary_place_of_performance_state_code", "type_of_set_aside",
+    "primary_place_of_performance_state_code", "type_of_set_aside", "last_modified_date",
 ]
 
 
@@ -34,6 +34,7 @@ def row(n: int, code: str = "F", fao="-1000.50", date="2026-03-02", key=None, mo
         "usaspending_permalink": f"https://www.usaspending.gov/award/{key}/",
         "primary_place_of_performance_state_code": "VA",
         "type_of_set_aside": "",
+        "last_modified_date": "",
     }
     r.update(extra)
     return r
